@@ -43,8 +43,10 @@ scholarly pages are a difficult case. They may require per-language configuratio
 and often degrade when several scripts appear in the same paragraph.
 
 Google Document AI can process mixed scripts in a single OCR pass, which made it
-useful for pages containing vocalized Hebrew, Arabic, Syriac, Greek, Latin-script
-prose, and transliterations with diacritics such as `ā`, `ē`, `ḥ`, and `ṣ`.
+useful for pages containing vocalized Hebrew, Arabic, Syriac, Greek, and Latin-script
+prose. It has limits: in tests on five pages it often lost the diacritics in
+transliterations (such as `ā`, `ē`, `ḥ`, and `ṣ`), and it sometimes read Syriac as
+Arabic. See the [OCR evaluation notes](docs/ocr-evaluation.md) for the results.
 
 ---
 
