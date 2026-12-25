@@ -1,110 +1,111 @@
-from pathlib import Path
+#!/usr/bin/env python3
+"""OCR a folder of page scans with Google Document AI, one image per page.
+
+    python3 ocr.py scans/ output/                 every image in the folder
+    python3 ocr.py scans/ output/ 0021 0275-0292  only these pages (file names without extension)
+
+For every page NNNN it writes:
+    NNNN.json         the full Document AI response: layout, positions, confidence, languages
+    NNNN.txt          the plain text
+    NNNN.lines.jsonl  one row per printed line: text, box (0-1: x0 y0 x1 y1), confidence, languages
+
+Pages that are already done are skipped, so the script can be stopped and started again.
+"""
+import json
+import os
 import re
-from tempfile import TemporaryDirectory
-from time import sleep
+import sys
+import time
+from pathlib import Path
 
-from google.api_core.client_options import ClientOptions
-from google.cloud import documentai
-from pypdf import PdfReader, PdfWriter
+# Your own Google Cloud project and Document OCR processor
+PROJECT_ID = os.environ.get("DOCAI_PROJECT_ID", "your-project-id")
+LOCATION = os.environ.get("DOCAI_LOCATION", "us")
+PROCESSOR_ID = os.environ.get("DOCAI_PROCESSOR_ID", "your-processor-id")
 
-
-PROJECT_ID = "your-project-id"
-LOCATION = "us"
-PROCESSOR_ID = "your-processor-id"
-PDF_PATH = "document.pdf"
-OUTPUT_PATH = "output.txt"
-CHUNK_SIZE = 15
-MAX_RETRIES = 3
+MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".tif": "image/tiff", ".tiff": "image/tiff"}
+RETRIES = 4
 
 
-def run_ocr() -> None:
+def select(scans, wanted):
+    """Page images in name order; 'wanted' holds names or ranges such as 0275-0292."""
+    pages = {p.stem: p for p in sorted(scans.iterdir()) if p.suffix.lower() in MIME}
+    if not wanted:
+        return list(pages.values())
+    names = []
+    for w in wanted:
+        r = re.fullmatch(r"(\d+)-(\d+)", w)
+        names += [str(i).zfill(len(r[1])) for i in range(int(r[1]), int(r[2]) + 1)] if r else [w]
+    missing = [n for n in names if n not in pages]
+    if missing:
+        sys.exit("Not found in the scans folder: " + ", ".join(missing))
+    return [pages[n] for n in dict.fromkeys(names)]
+
+
+def text_of(doc, layout):
+    return "".join(doc.text[int(s.start_index or 0):int(s.end_index)] for s in layout.text_anchor.text_segments)
+
+
+def lines_of(doc):
+    for page in doc.pages:
+        for line in page.lines:
+            v = line.layout.bounding_poly.normalized_vertices
+            xs, ys = [p.x for p in v], [p.y for p in v]
+            yield {
+                "text": text_of(doc, line.layout).rstrip("\n"),
+                "box": [round(n, 4) for n in (min(xs), min(ys), max(xs), max(ys))] if v else None,
+                "conf": round(line.layout.confidence, 3),
+                "langs": [lang.language_code for lang in line.detected_languages],
+            }
+
+
+def save(doc, out, name, documentai):
+    for page in doc.pages:  # the response carries a copy of the scan, which we already have
+        page.image = documentai.Document.Page.Image()
+    (out / f"{name}.json").write_text(documentai.Document.to_json(doc, indent=0), encoding="utf-8")
+    (out / f"{name}.txt").write_text(doc.text, encoding="utf-8")
+    rows = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in lines_of(doc))
+    (out / f"{name}.lines.jsonl").write_text(rows, encoding="utf-8")  # written last: marks the page as done
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    scans, out = Path(sys.argv[1]), Path(sys.argv[2])
+    pages = select(scans, sys.argv[3:])
+    if PROJECT_ID == "your-project-id" or PROCESSOR_ID == "your-processor-id":
+        sys.exit("Set DOCAI_PROJECT_ID and DOCAI_PROCESSOR_ID first (see README).")
+
+    from google.api_core.client_options import ClientOptions
+    from google.cloud import documentai_v1 as documentai
+
     client = documentai.DocumentProcessorServiceClient(
-        client_options=ClientOptions(api_endpoint=f"{LOCATION}-documentai.googleapis.com")
-    )
-    name = client.processor_path(PROJECT_ID, LOCATION, PROCESSOR_ID)
+        client_options=ClientOptions(api_endpoint=f"{LOCATION}-documentai.googleapis.com"))
+    processor = client.processor_path(PROJECT_ID, LOCATION, PROCESSOR_ID)
+    out.mkdir(parents=True, exist_ok=True)
 
-    input_path = Path(PDF_PATH)
-    output_path = Path(OUTPUT_PATH)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    reader = PdfReader(str(input_path))
-    page_count = len(reader.pages)
-    completed_chunks = read_completed_chunks(output_path)
-
-    with TemporaryDirectory() as tmp_dir:
-        tmp_path = Path(tmp_dir)
-
-        for start in range(0, page_count, CHUNK_SIZE):
-            end = min(start + CHUNK_SIZE, page_count)
-            chunk_key = (start + 1, end)
-
-            if chunk_key in completed_chunks:
-                print(f"Skipping pages {start + 1}-{end}")
-                continue
-
-            chunk_pdf = tmp_path / f"pages_{start + 1}_{end}.pdf"
-            write_pdf_chunk(reader, chunk_pdf, start, end)
-
-            text = process_chunk_with_retries(client, name, chunk_pdf)
-            marker = f"\n\n=== Pages {start + 1}-{end} ===\n\n"
-
-            with output_path.open("a", encoding="utf-8") as handle:
-                handle.write(marker)
-                handle.write(text)
-
-            print(f"Saved pages {start + 1}-{end}")
-
-
-def write_pdf_chunk(reader: PdfReader, output_path: Path, start: int, end: int) -> None:
-    writer = PdfWriter()
-    for page_index in range(start, end):
-        writer.add_page(reader.pages[page_index])
-
-    with output_path.open("wb") as handle:
-        writer.write(handle)
-
-
-def process_chunk_with_retries(
-    client: documentai.DocumentProcessorServiceClient,
-    processor_name: str,
-    pdf_path: Path,
-) -> str:
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            return process_chunk(client, processor_name, pdf_path)
-        except Exception as exc:
-            if attempt == MAX_RETRIES:
-                return f"[OCR FAILED] {type(exc).__name__}: {exc}\n"
-            sleep(2 * attempt)
-
-    return "[OCR FAILED]\n"
-
-
-def process_chunk(
-    client: documentai.DocumentProcessorServiceClient,
-    processor_name: str,
-    pdf_path: Path,
-) -> str:
-    raw_document = documentai.RawDocument(
-        content=pdf_path.read_bytes(),
-        mime_type="application/pdf",
-    )
-
-    request = documentai.ProcessRequest(name=processor_name, raw_document=raw_document)
-    result = client.process_document(request=request)
-    return result.document.text or ""
-
-
-def read_completed_chunks(output_path: Path) -> set[tuple[int, int]]:
-    if not output_path.exists():
-        return set()
-
-    text = output_path.read_text(encoding="utf-8", errors="replace")
-    return {
-        (int(match.group(1)), int(match.group(2)))
-        for match in re.finditer(r"=== Pages (\d+)-(\d+) ===", text)
-    }
+    failed = []
+    for n, page in enumerate(pages, 1):
+        label = f"[{n}/{len(pages)}] {page.stem}"
+        if (out / f"{page.stem}.lines.jsonl").exists():
+            print(label, "already done")
+            continue
+        raw = documentai.RawDocument(content=page.read_bytes(), mime_type=MIME[page.suffix.lower()])
+        for attempt in range(1, RETRIES + 1):
+            try:
+                doc = client.process_document(request=documentai.ProcessRequest(name=processor, raw_document=raw)).document
+                save(doc, out, page.stem, documentai)
+                print(label, "ok")
+                break
+            except Exception as e:
+                print(label, f"error ({type(e).__name__}), attempt {attempt} of {RETRIES}")
+                if attempt < RETRIES:
+                    time.sleep(10 * attempt)
+        else:
+            failed.append(page.stem)
+    if failed:
+        sys.exit("Failed, run again to retry: " + ", ".join(failed))
 
 
 if __name__ == "__main__":
-    run_ocr()
+    main()

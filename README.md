@@ -1,56 +1,58 @@
 # multilingual-ocr
 
-A small OCR script for scanned scholarly PDFs that combine multiple writing systems.
+OCR for scanned scholarly books that mix many scripts on one page: German, Hebrew,
+Aramaic, Syriac, Arabic, Persian, Greek, and transliterations with diacritics.
 
-I wrote this while working with historical academic books where German or other
-Latin-script prose appears on the same page as vocalized Hebrew, Aramaic, Arabic,
-Syriac, Greek, and scholarly transliterations with diacritics. These are the kinds
-of pages where standard OCR workflows often become fragile.
+The working case is *Die Flora der Juden* by Immanuel Löw (4 vols., 1924-1934). The aim
+is a transcription that matches the printed page letter by letter, and that marks every
+word it is not sure about.
 
-This is not a new OCR engine. It is a simple, reproducible setup for sending scanned
-PDFs to Google Document AI and saving the result as UTF-8 text.
+The input is a folder of page scans, one image per page. For this book they are the
+full-resolution scans published by the
+[Frankfurt University Library](https://sammlungen.ub.uni-frankfurt.de/freimann/content/titleinfo/781127):
+2,670 images.
 
----
-
-## What it does
-
-```text
-Scanned PDF  ->  Google Document AI OCR  ->  UTF-8 TXT
-```
-
-The script:
-
-- splits a PDF into 15-page chunks
-- sends each chunk to Google Document AI
-- writes the OCR result to one `.txt` file
-- adds page-range markers such as `=== Pages 1-15 ===`
-- retries failed chunks
-- marks failed chunks as `[OCR FAILED]`
-- can be rerun without repeating chunks already present in the output file
-
-It does not translate the text. If the PDF is in German, Hebrew, Arabic, Syriac, or
-Greek, the output text remains in those languages/scripts.
-
-It also does not currently include structured extraction, JSON, CSV, a database, or
-a catalog interface.
+![A page from Die Flora der Juden with Hebrew, Syriac, Arabic and Greek](docs/test-pages/vol1-p063.jpg)
 
 ---
 
-## Why Google Document AI
+## The approach
 
-Open-source OCR tools such as Tesseract can be very useful, but mixed-script
-scholarly pages are a difficult case. They may require per-language configuration
-and often degrade when several scripts appear in the same paragraph.
+No single engine I tested reads all of these scripts well. So each word is read by two
+engines, chosen by script, and the readings are compared:
 
-Google Document AI can process mixed scripts in a single OCR pass, which made it
-useful for pages containing vocalized Hebrew, Arabic, Syriac, Greek, and Latin-script
-prose. It has limits: in tests on five pages it often lost the diacritics in
-transliterations (such as `ā`, `ē`, `ḥ`, and `ṣ`), and it sometimes read Syriac as
-Arabic. See the [OCR evaluation notes](docs/ocr-evaluation.md) for the results.
+| Script | Readers |
+|---|---|
+| German, transliterations, Greek, numbers | Claude Haiku + Google Document AI |
+| Hebrew, and Aramaic in Hebrew letters | Google Document AI + heb_rivok (Tesseract) |
+| Arabic and Persian | Google Document AI + OpenITI (Kraken) |
+| Syriac, Serto and Estrangela | Qoruyo (Kraken) + Google Document AI |
+
+- If the two readers agree, the word is accepted.
+- If they disagree, the word is marked and both readings are kept for proofreading.
+- The comparison is done by a script with fixed rules, not by a language model, so that
+  printing errors and old spellings are not silently "corrected".
 
 ---
 
-## Requirements
+## Where it stands
+
+| Step | Status |
+|---|---|
+| Google Document AI over the whole book, page by page | Done, with `ocr.py` in this repository |
+| Comparing engines on five test pages | Done, see the [evaluation notes](docs/ocr-evaluation.md) |
+| Finding and cutting out the non-Latin words automatically | Being tested |
+| Merging all readers into one marked text | Next |
+| Proofreading by people who read each script | Later |
+
+Only `ocr.py` is published here so far. The other scripts will be added once they work
+and have been measured.
+
+---
+
+## Running `ocr.py`
+
+### Requirements
 
 - Python 3.10+
 - A Google Cloud account
@@ -64,9 +66,7 @@ Install dependencies:
 pip install -r requirements.txt
 ```
 
----
-
-## Google Cloud setup
+### Google Cloud setup
 
 1. Create a Google Cloud project at [console.cloud.google.com](https://console.cloud.google.com).
 2. Enable the **Cloud Document AI API**.
@@ -82,66 +82,42 @@ export GOOGLE_APPLICATION_CREDENTIALS="/path/to/google-credentials.json"
 Do not commit your Google credentials to GitHub. Each user should create and use
 their own Google Cloud project, Document AI processor, and private key.
 
----
+### Usage
 
-## Usage
-
-Edit the configuration block at the top of `ocr.py`:
-
-```python
-PROJECT_ID = "your-project-id"
-LOCATION = "us"
-PROCESSOR_ID = "your-processor-id"
-PDF_PATH = "document.pdf"
-OUTPUT_PATH = "output.txt"
-```
-
-Then run:
+Set your own project and processor:
 
 ```bash
-python3 ocr.py
+export DOCAI_PROJECT_ID="your-project-id"
+export DOCAI_PROCESSOR_ID="your-processor-id"
 ```
 
-For large PDFs, the script processes the file in chunks. If the run stops in the
-middle, run the script again; chunks already written to the output file will be
-skipped.
+Then give the script a folder of scans and a folder for the results:
 
----
-
-## Output
-
-The output is plain UTF-8 text with page markers so passages can be traced back to
-the source PDF:
-
-```text
-=== Pages 1-15 ===
-
-Veröffentlichungen der Alexander Kohut Memorial Foundation ...
-
-=== Pages 16-30 ===
-
-כרכום -- Crocus sativus L.
-
-Das Wort כַּרְכֹּם (karkōm) begegnet im A.T. nur HL 4, 13 ...
-arab. زعفران zaʻafrān -- syr. ܟܘܪܟܡܐ kurkemā (Peš., Bar Bahlul 909)
+```bash
+python3 ocr.py scans/ output/
 ```
 
-If a chunk fails after retries, the output includes:
+To read only some of the pages, add their names or a range:
 
-```text
-[OCR FAILED]
+```bash
+python3 ocr.py scans/ output/ 0021 0275-0292
 ```
 
----
+Pages that are already done are skipped, so a run can be stopped and started again.
+Google charges for every page it reads.
 
-## Case study
+### Output
 
-This script was used while processing *Die Flora der Juden* by Immanuel Löw
-(4 vols., 1924-1934), a multilingual philological and ethnobotanical work.
+Three files for every page image:
 
-The project needed a practical OCR step before any later research work could happen:
-no structured data, no CSV, and no catalog can exist until the scanned pages become
-usable text.
+| File | Content |
+|---|---|
+| `0024.txt` | The plain text |
+| `0024.lines.jsonl` | One row per printed line: text, position on the page, confidence, languages |
+| `0024.json` | The full Document AI response, with the position of every word |
+
+The word positions are what makes the next step possible: finding each Hebrew, Syriac or
+Arabic word on the scan and giving it to a second reader.
 
 ---
 
